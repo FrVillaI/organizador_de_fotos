@@ -4,6 +4,8 @@ Aplicación de escritorio para organizar grandes cantidades de archivos de forma
 
 Puedes elegir **qué tipos de archivo organizar** desde el botón **🗂 Tipos** de la barra superior: marca categorías completas (Imágenes, PDF, Documentos…) o extensiones individuales (`.pdf`, `.docx`, `.xlsx`…) y la grilla se filtra al instante.
 
+![Vista del programa SmartFile](img/demo.png)
+
 ---
 
 ## Requisitos
