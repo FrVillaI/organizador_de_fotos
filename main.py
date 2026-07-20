@@ -8,21 +8,30 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QDialog, QRadioButton, QButtonGroup,
     QStatusBar, QToolBar, QSplitter, QTreeWidget, QTreeWidgetItem,
     QAbstractItemView, QStyledItemDelegate, QStyle, QSizePolicy,
-    QDialogButtonBox, QFrame
+    QDialogButtonBox, QFrame, QToolButton, QMenu, QProgressBar,
+    QTextEdit, QScrollArea, QStackedWidget
 )
 from PySide6.QtCore import (
     Qt, QSize, QByteArray, QDataStream, QIODevice, QMimeData,
-    Signal, QPoint, QRect
+    Signal, QPoint, QRect, QThread
 )
 from PySide6.QtGui import (
     QAction, QIcon, QPixmap, QPainter, QFont, QColor, QBrush,
     QPen, QKeySequence, QShortcut, QFontMetrics, QPalette
 )
 
-from PIL import Image
 from PIL.ImageQt import ImageQt
 
-from organizer import Organizador, generar_thumbnail, TAM_THUMBNAIL
+from organizer import (
+    SmartFile, generar_thumbnail, TAM_THUMBNAIL, COLORES_CATEGORIA,
+    EXT_IMAGENES, EXT_TEXTO, renderizar_pdf, extraer_texto
+)
+
+
+def ruta_recurso(rel):
+    """Ruta a un recurso, tanto en desarrollo como empaquetado (PyInstaller)."""
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
 
 
 # Roles personalizados para QListWidgetItem
@@ -33,12 +42,117 @@ DUP_ROLE = Qt.UserRole + 4
 DUP_CANT_ROLE = Qt.UserRole + 5
 
 
+class DialogoCargando(QDialog):
+    """Modal de feedback mientras se escanea y analiza la carpeta.
+
+    Muestra una rueda de carga (barra indeterminada) durante el escaneo
+    y una barra de progreso durante el análisis de duplicados. Opcional-
+    mente permite cancelar el análisis.
+    """
+
+    cancelado = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Cargando")
+        self.setModal(True)
+        self.setFixedSize(400, 150)
+        # Sin botón de cerrar en la barra de título: se cierra al terminar.
+        self.setWindowFlags(Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
+        self.setStyleSheet("""
+            QDialog { background-color: #2d2d2d; }
+            QLabel { color: #e0e0e0; font-size: 14px; }
+            QProgressBar {
+                background-color: #1e1e1e; border: 1px solid #444;
+                border-radius: 5px; height: 18px; text-align: center;
+                color: #e0e0e0;
+            }
+            QProgressBar::chunk { background-color: #0078d4; border-radius: 4px; }
+            QPushButton {
+                background-color: #3a3a3a; color: #ccc; border: 1px solid #555;
+                border-radius: 4px; padding: 6px 16px;
+            }
+            QPushButton:hover { background-color: #4a4a4a; }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(14)
+        layout.setContentsMargins(24, 22, 24, 20)
+
+        self.label = QLabel("Escaneando archivos…")
+        self.label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.label)
+
+        self.barra = QProgressBar()
+        self.barra.setRange(0, 0)  # indeterminado = rueda de carga
+        self.barra.setTextVisible(False)
+        layout.addWidget(self.barra)
+
+        fila = QHBoxLayout()
+        fila.addStretch()
+        self.btn_cancelar = QPushButton("Cancelar")
+        self.btn_cancelar.clicked.connect(self.cancelado.emit)
+        fila.addWidget(self.btn_cancelar)
+        fila.addStretch()
+        layout.addLayout(fila)
+
+    def modo_indeterminado(self, texto):
+        self.label.setText(texto)
+        self.barra.setRange(0, 0)
+        self.barra.setTextVisible(False)
+        self.btn_cancelar.setEnabled(False)
+
+    def modo_progreso(self, texto):
+        self.label.setText(texto)
+        self.barra.setTextVisible(True)
+        self.btn_cancelar.setEnabled(True)
+
+    def actualizar(self, hechos, total):
+        if total > 0:
+            self.barra.setRange(0, total)
+            self.barra.setValue(hechos)
+            self.label.setText(f"Analizando duplicados…  {hechos}/{total}")
+        else:
+            self.barra.setRange(0, 1)
+            self.barra.setValue(1)
+
+    def closeEvent(self, event):
+        # Impedir cierre manual mientras está activo; se cierra por código.
+        event.ignore()
+
+
+class TrabajadorDuplicados(QThread):
+    """Ejecuta la detección de duplicados en segundo plano.
+
+    Mantiene la interfaz responsiva mientras se leen y hashean los
+    archivos. Emite progreso y un resumen al terminar.
+    """
+
+    progreso = Signal(int, int)      # (hechos, total)
+    terminado = Signal(dict)         # resumen {grupos_dup, total_copias}
+
+    def __init__(self, gestor, parent=None):
+        super().__init__(parent)
+        self.gestor = gestor
+        self._cancelar = False
+
+    def cancelar(self):
+        self._cancelar = True
+
+    def run(self):
+        resumen = self.gestor.analizar_duplicados(
+            callback_progreso=lambda h, t: self.progreso.emit(h, t),
+            esta_cancelado=lambda: self._cancelar,
+        )
+        self.terminado.emit(resumen)
+
+
 class DialogoDuplicados(QDialog):
     """Diálogo al mover fotos que incluyen duplicados."""
 
     def __init__(self, cantidad, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Fotos duplicadas detectadas")
+        self.setWindowTitle("Archivos duplicados detectados")
         self.setMinimumWidth(480)
         self.setStyleSheet("""
             QDialog { background-color: #2d2d2d; color: #ccc; }
@@ -51,8 +165,8 @@ class DialogoDuplicados(QDialog):
         layout.setSpacing(12)
 
         msg = QLabel(
-            f"Hay {cantidad} {'foto duplicada' if cantidad == 1 else 'fotos duplicadas'} "
-            f"entre las seleccionadas."
+            f"Hay {cantidad} {'archivo duplicado' if cantidad == 1 else 'archivos duplicados'} "
+            f"entre los seleccionados."
         )
         msg.setWordWrap(True)
         layout.addWidget(msg)
@@ -61,7 +175,7 @@ class DialogoDuplicados(QDialog):
 
         self.grupo = QButtonGroup(self)
 
-        r1 = QRadioButton("Mover todas (originales y copias)")
+        r1 = QRadioButton("Mover todos (originales y copias)")
         r1.setChecked(True)
         self.grupo.addButton(r1, 0)
         layout.addWidget(r1)
@@ -109,7 +223,7 @@ class DialogoOriginalMovido(QDialog):
         layout.setSpacing(12)
 
         msg = QLabel(
-            f'La foto "{nombre_foto}" es idéntica a una que '
+            f'El archivo "{nombre_foto}" es idéntico a uno que '
             f'ya está en "{carpeta_dest}".'
         )
         msg.setWordWrap(True)
@@ -128,7 +242,7 @@ class DialogoOriginalMovido(QDialog):
         self.grupo.addButton(r2, 1)
         layout.addWidget(r2)
 
-        r3 = QRadioButton("No mover esta foto")
+        r3 = QRadioButton("No mover este archivo")
         self.grupo.addButton(r3, 2)
         layout.addWidget(r3)
 
@@ -259,15 +373,217 @@ class ListaCarpetasWidget(QListWidget):
         super().dropEvent(event)
 
 
+class MenuTipos(QMenu):
+    """Menú desplegable de tipos que NO se cierra al marcar/desmarcar
+    una casilla, para permitir seleccionar varios tipos de una vez."""
+
+    def mouseReleaseEvent(self, event):
+        action = self.activeAction()
+        if action and action.isCheckable() and action.isEnabled():
+            action.trigger()  # alterna y emite triggered(checked)
+            return  # se mantiene el menú abierto
+        super().mouseReleaseEvent(event)
+
+
+class PanelVistaPrevia(QWidget):
+    """Panel lateral que previsualiza el archivo seleccionado.
+
+    Se actualiza automáticamente al seleccionar un archivo:
+      - Imágenes: se muestran a mayor tamaño.
+      - PDF: se renderiza la página (con navegación ◀ n/N ▶).
+      - Texto (.txt/.md/.csv/.log) y Word (.docx): se muestra el texto.
+      - Otros: se muestran los metadatos del archivo.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pixmap_original = None
+        self._ruta_pdf = None
+        self._pagina_pdf = 0
+        self._total_pdf = 0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 8, 4, 8)
+        layout.setSpacing(6)
+
+        layout.addWidget(QLabel("Vista previa:"))
+
+        self.label_nombre = QLabel("—")
+        self.label_nombre.setWordWrap(True)
+        self.label_nombre.setStyleSheet("font-weight: bold; color: #e0e0e0;")
+        layout.addWidget(self.label_nombre)
+
+        self.label_meta = QLabel("")
+        self.label_meta.setWordWrap(True)
+        self.label_meta.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addWidget(self.label_meta)
+
+        # Barra de navegación de páginas (solo visible en PDF).
+        self.barra_pdf = QWidget()
+        fila_pdf = QHBoxLayout(self.barra_pdf)
+        fila_pdf.setContentsMargins(0, 0, 0, 0)
+        fila_pdf.setSpacing(6)
+        self.btn_pdf_prev = QPushButton("◀")
+        self.btn_pdf_prev.setFixedWidth(36)
+        self.btn_pdf_prev.clicked.connect(self._pdf_anterior)
+        self.label_pdf_pag = QLabel("1/1")
+        self.label_pdf_pag.setAlignment(Qt.AlignCenter)
+        self.label_pdf_pag.setStyleSheet("color: #bbb; font-size: 12px;")
+        self.btn_pdf_next = QPushButton("▶")
+        self.btn_pdf_next.setFixedWidth(36)
+        self.btn_pdf_next.clicked.connect(self._pdf_siguiente)
+        fila_pdf.addWidget(self.btn_pdf_prev)
+        fila_pdf.addWidget(self.label_pdf_pag, 1)
+        fila_pdf.addWidget(self.btn_pdf_next)
+        self.barra_pdf.hide()
+        layout.addWidget(self.barra_pdf)
+
+        # Contenido: pila con página de imagen (con scroll) y página de texto.
+        self.stack = QStackedWidget()
+
+        self.scroll_img = QScrollArea()
+        self.scroll_img.setWidgetResizable(True)
+        self.scroll_img.setAlignment(Qt.AlignCenter)
+        self.scroll_img.setStyleSheet(
+            "QScrollArea { background:#1a1a1a; border:1px solid #333;"
+            " border-radius:4px; }")
+        self.label_imagen = QLabel("Selecciona un archivo para previsualizar")
+        self.label_imagen.setAlignment(Qt.AlignCenter)
+        self.label_imagen.setWordWrap(True)
+        self.label_imagen.setStyleSheet("color:#666; padding:20px;")
+        self.scroll_img.setWidget(self.label_imagen)
+        self.stack.addWidget(self.scroll_img)      # índice 0
+
+        self.texto = QTextEdit()
+        self.texto.setReadOnly(True)
+        self.texto.setStyleSheet(
+            "QTextEdit { background:#1a1a1a; color:#ccc; border:1px solid #333;"
+            " border-radius:4px; font-family:Consolas,'Courier New',monospace;"
+            " font-size:12px; padding:6px; }")
+        self.stack.addWidget(self.texto)           # índice 1
+
+        layout.addWidget(self.stack, 1)
+
+    # ---- API pública ----
+
+    def limpiar(self):
+        self.label_nombre.setText("—")
+        self.label_meta.setText("")
+        self._reset_pdf()
+        self._mensaje("Selecciona un archivo para previsualizar")
+
+    def mostrar(self, foto):
+        """Muestra la vista previa de un archivo (dict con metadatos)."""
+        self._reset_pdf()
+        self.label_nombre.setText(foto['nombre'])
+        self.label_meta.setText(self._meta_texto(foto))
+
+        ext = foto['ext']
+        ruta = foto['ruta']
+        if ext in EXT_IMAGENES:
+            self._mostrar_imagen(ruta)
+        elif ext == '.pdf':
+            self._mostrar_pdf(ruta, 0)
+        elif ext in EXT_TEXTO or ext == '.docx':
+            self._mostrar_texto(ruta)
+        else:
+            self._mensaje(f"Sin vista previa disponible para {ext}")
+
+    # ---- Helpers internos ----
+
+    def _meta_texto(self, foto):
+        import datetime
+        tam = foto['tamano']
+        if tam < 1024 * 1024:
+            tam_txt = f"{tam / 1024:.0f} KB"
+        else:
+            tam_txt = f"{tam / (1024 * 1024):.1f} MB"
+        fecha = datetime.datetime.fromtimestamp(
+            foto['modificado']).strftime('%Y-%m-%d %H:%M')
+        return f"{foto['categoria']} · {foto['ext']} · {tam_txt} · {fecha}"
+
+    def _mensaje(self, texto):
+        self._pixmap_original = None
+        self.label_imagen.setPixmap(QPixmap())
+        self.label_imagen.setText(texto)
+        self.stack.setCurrentWidget(self.scroll_img)
+
+    def _set_pixmap(self, pixmap):
+        if pixmap.isNull():
+            self._mensaje("No se pudo generar la vista previa")
+            return
+        self._pixmap_original = pixmap
+        self.label_imagen.setText("")
+        self.stack.setCurrentWidget(self.scroll_img)
+        self._reescalar_pixmap()
+
+    def _reescalar_pixmap(self):
+        if self._pixmap_original is None:
+            return
+        ancho = max(60, self.scroll_img.viewport().width() - 6)
+        ancho = min(ancho, self._pixmap_original.width())
+        escalado = self._pixmap_original.scaledToWidth(
+            ancho, Qt.SmoothTransformation)
+        self.label_imagen.setPixmap(escalado)
+
+    def _mostrar_imagen(self, ruta):
+        try:
+            img = Image.open(ruta).convert('RGB')
+            img.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
+            self._set_pixmap(QPixmap.fromImage(ImageQt(img)))
+        except Exception:
+            self._mensaje("No se pudo abrir la imagen")
+
+    def _mostrar_pdf(self, ruta, pagina):
+        img, total = renderizar_pdf(ruta, pagina, ancho_max=1000)
+        if img is None:
+            self._mensaje("No se pudo renderizar el PDF")
+            return
+        self._ruta_pdf = ruta
+        self._pagina_pdf = pagina
+        self._total_pdf = total
+        self._set_pixmap(QPixmap.fromImage(ImageQt(img)))
+        self.label_pdf_pag.setText(f"{pagina + 1}/{total}")
+        self.btn_pdf_prev.setEnabled(pagina > 0)
+        self.btn_pdf_next.setEnabled(pagina < total - 1)
+        self.barra_pdf.setVisible(total > 1)
+
+    def _pdf_anterior(self):
+        if self._ruta_pdf and self._pagina_pdf > 0:
+            self._mostrar_pdf(self._ruta_pdf, self._pagina_pdf - 1)
+
+    def _pdf_siguiente(self):
+        if self._ruta_pdf and self._pagina_pdf < self._total_pdf - 1:
+            self._mostrar_pdf(self._ruta_pdf, self._pagina_pdf + 1)
+
+    def _mostrar_texto(self, ruta):
+        txt = extraer_texto(ruta)
+        if txt is None:
+            self._mensaje("No se pudo leer el documento")
+            return
+        self.texto.setPlainText(txt if txt.strip() else "(documento vacío)")
+        self.stack.setCurrentWidget(self.texto)
+
+    def _reset_pdf(self):
+        self._ruta_pdf = None
+        self._pagina_pdf = 0
+        self._total_pdf = 0
+        self.barra_pdf.hide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reescalar_pixmap()
+
+
 class VentanaPrincipal(QMainWindow):
-    """Ventana principal del Organizador de Fotos."""
+    """Ventana principal de SmartFile."""
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Organizador de Fotos")
+        self.setWindowTitle("SmartFile")
         self.setMinimumSize(1200, 750)
 
-        self.organizador = Organizador()
+        self.gestor = SmartFile()
         self.cache_thumbnails = {}
         self.rutas_asignadas = {}
         self.pagina_actual = 0
@@ -277,6 +593,17 @@ class VentanaPrincipal(QMainWindow):
         self.filtro_actual = 'todos'
         self.total_filtradas = 0
         self.total_paginas = 0
+
+        # Selección de tipos de archivo
+        self.extensiones_seleccionadas = set()
+        self.tipos_presentes = {}
+        self.action_ext = {}
+        self.action_cat = {}
+
+        # Trabajador de detección de duplicados en segundo plano
+        self.trabajador_dup = None
+        self.dialogo_carga = None
+        self._dup_cancelado = False
 
         self._setup_ui()
         self._setup_shortcuts()
@@ -309,6 +636,48 @@ class VentanaPrincipal(QMainWindow):
         self.btn_deshacer.triggered.connect(self.deshacer_movimiento)
         toolbar.addAction(self.btn_deshacer)
 
+        toolbar.addSeparator()
+
+        # Selector de tipos de archivo a organizar
+        self.menu_tipos = MenuTipos(self)
+        self.menu_tipos.setStyleSheet("""
+            QMenu {
+                background-color: #2d2d2d; color: #ccc;
+                border: 1px solid #444; padding: 4px;
+            }
+            QMenu::item { padding: 5px 22px 5px 8px; border-radius: 4px; }
+            QMenu::item:selected { background-color: #333; }
+            QMenu::indicator { width: 16px; height: 16px; }
+            QMenu::separator { height: 1px; background: #444; margin: 4px 6px; }
+        """)
+
+        self.btn_tipos = QToolButton()
+        self.btn_tipos.setText("🗂  Tipos ▾")
+        self.btn_tipos.setEnabled(False)
+        self.btn_tipos.setMenu(self.menu_tipos)
+        self.btn_tipos.setPopupMode(QToolButton.InstantPopup)
+        self.btn_tipos.setStyleSheet("""
+            QToolButton {
+                background-color: transparent; color: #ccc;
+                border: none; padding: 6px 10px; font-size: 13px;
+            }
+            QToolButton:hover { background-color: #333; border-radius: 4px; }
+            QToolButton:disabled { color: #666; }
+            QToolButton::menu-indicator { image: none; }
+        """)
+        toolbar.addWidget(self.btn_tipos)
+
+        toolbar.addSeparator()
+
+        # Conmutador para mostrar/ocultar la columna de vista previa.
+        self.btn_toggle_preview = QAction("👁  Vista previa", self)
+        self.btn_toggle_preview.setCheckable(True)
+        self.btn_toggle_preview.setChecked(True)
+        self.btn_toggle_preview.setToolTip(
+            "Mostrar u ocultar la columna de vista previa")
+        self.btn_toggle_preview.triggered.connect(self._toggle_preview)
+        toolbar.addAction(self.btn_toggle_preview)
+
         # Central widget
         central = QWidget()
         self.setCentralWidget(central)
@@ -335,7 +704,7 @@ class VentanaPrincipal(QMainWindow):
         layout_izq.addLayout(barra_top)
 
         self.input_busqueda = QLineEdit()
-        self.input_busqueda.setPlaceholderText("Buscar fotos por nombre...")
+        self.input_busqueda.setPlaceholderText("Buscar archivos por nombre...")
         self.input_busqueda.textChanged.connect(self._on_busqueda_cambiada)
         self.input_busqueda.setStyleSheet("padding: 5px 8px;")
         barra_top.addWidget(self.input_busqueda, 2)
@@ -387,7 +756,13 @@ class VentanaPrincipal(QMainWindow):
         layout_der.setSpacing(6)
         splitter.addWidget(panel_der)
 
-        splitter.setSizes([850, 300])
+        # ---- Panel central: vista previa (se inserta entre grilla y carpetas) ----
+        self.panel_preview = PanelVistaPrevia()
+        splitter.insertWidget(1, self.panel_preview)
+
+        splitter.setSizes([560, 360, 280])
+        self.splitter = splitter
+        self._sizes_preview = None
 
         # Crear carpeta
         layout_crear = QHBoxLayout()
@@ -511,36 +886,220 @@ class VentanaPrincipal(QMainWindow):
 
     def abrir_carpeta(self):
         carpeta = QFileDialog.getExistingDirectory(
-            self, "Seleccionar carpeta con fotos")
+            self, "Seleccionar carpeta a organizar")
         if not carpeta:
             return
 
-        self.label_estado.setText("Escaneando y analizando fotos...")
+        # Si había un análisis previo en curso, se cancela antes de recargar.
+        self._detener_trabajador_dup()
+
+        # Modal de feedback: rueda de carga mientras se escanea.
+        self.dialogo_carga = DialogoCargando(self)
+        self.dialogo_carga.modo_indeterminado("Escaneando archivos…")
+        self.dialogo_carga.show()
+        self.label_estado.setText("Escaneando archivos...")
         QApplication.processEvents()
 
-        resumen = self.organizador.cargar_carpeta(carpeta)
+        # Escaneo rápido (no lee el contenido de los archivos).
+        resumen = self.gestor.cargar_carpeta(carpeta)
 
         self.cache_thumbnails.clear()
         self.rutas_asignadas.clear()
         self.pagina_actual = 0
 
+        # Por defecto se organizan todos los tipos conocidos (excepto 'Otros')
+        self.tipos_presentes = self.gestor.extensiones_presentes()
+        seleccion = set()
+        for cat, exts in self.tipos_presentes.items():
+            if cat != 'Otros':
+                seleccion.update(exts)
+        if not seleccion:  # carpeta solo con archivos "Otros"
+            seleccion = {e for exts in self.tipos_presentes.values() for e in exts}
+        self.extensiones_seleccionadas = seleccion
+        self._construir_menu_tipos()
+        self.btn_tipos.setEnabled(bool(self.tipos_presentes))
+
+        # La grilla ya se puede mostrar de inmediato; los duplicados llegan
+        # después, desde el hilo en segundo plano.
         self._refrescar_grilla()
         self._refrescar_carpetas()
         self._refrescar_duplicados()
+        self.panel_preview.limpiar()
 
-        texto_dup = (
-            f" | {resumen['grupos_dup']} grupos duplicados "
-            f"({resumen['total_copias']} copias)"
-        )
         self.label_estado.setText(
-            f"✅ {resumen['total']} fotos cargadas desde:\n{carpeta}")
-        self.label_conteo.setText(f"{resumen['total']} fotos")
-        self.label_dup.setText(texto_dup)
+            f"✅ {resumen['total']} archivos cargados desde:\n{carpeta}")
+        self.label_conteo.setText(f"{resumen['total']} archivos")
+        self.label_dup.setText(" | Analizando duplicados…")
         self.label_deshacer.setText("")
         self.btn_deshacer.setEnabled(False)
 
+        # El modal pasa a mostrar el progreso del análisis de duplicados.
+        self._dup_cancelado = False
+        self.dialogo_carga.modo_progreso("Analizando duplicados…")
+
+        # Lanzar detección de duplicados en segundo plano.
+        self.trabajador_dup = TrabajadorDuplicados(self.gestor, self)
+        self.trabajador_dup.progreso.connect(self._on_progreso_duplicados)
+        self.trabajador_dup.terminado.connect(self._on_duplicados_listos)
+        self.dialogo_carga.cancelado.connect(self.trabajador_dup.cancelar)
+        self.dialogo_carga.cancelado.connect(self._on_cancelar_duplicados)
+        self.trabajador_dup.start()
+
+    def _toggle_preview(self, visible):
+        """Muestra u oculta la columna de vista previa."""
+        if visible:
+            self.panel_preview.show()
+            if self._sizes_preview:
+                self.splitter.setSizes(self._sizes_preview)
+        else:
+            # Recordar el reparto actual para restaurarlo al reabrir.
+            self._sizes_preview = self.splitter.sizes()
+            self.panel_preview.hide()
+
+    def _on_cancelar_duplicados(self):
+        self._dup_cancelado = True
+        dlg = getattr(self, 'dialogo_carga', None)
+        if dlg is not None:
+            dlg.modo_indeterminado("Cancelando…")
+
+    def _detener_trabajador_dup(self):
+        """Cancela y espera al trabajador de duplicados si está activo."""
+        if self.trabajador_dup is not None:
+            # Desconectar para que un 'terminado' en cola no afecte a la
+            # nueva carga (el usuario reabrió mientras analizaba).
+            try:
+                self.trabajador_dup.terminado.disconnect()
+                self.trabajador_dup.progreso.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            if self.trabajador_dup.isRunning():
+                self.trabajador_dup.cancelar()
+                self.trabajador_dup.wait()
+        self.trabajador_dup = None
+
+        # Cerrar cualquier modal de carga que siguiera abierto.
+        dlg = getattr(self, 'dialogo_carga', None)
+        if dlg is not None:
+            dlg.accept()
+            self.dialogo_carga = None
+
+    def _on_progreso_duplicados(self, hechos, total):
+        dlg = getattr(self, 'dialogo_carga', None)
+        if dlg is not None:
+            dlg.actualizar(hechos, total)
+        if total > 0:
+            self.label_dup.setText(
+                f" | Analizando duplicados… {hechos}/{total}")
+
+    def _on_duplicados_listos(self, resumen):
+        # El trabajador terminó: cerrar modal y refrescar vista.
+        dlg = getattr(self, 'dialogo_carga', None)
+        if dlg is not None:
+            dlg.accept()  # cierra el modal (closeEvent solo bloquea el botón X)
+            self.dialogo_carga = None
+
+        self._refrescar_grilla()
+        self._refrescar_duplicados()
+        if self._dup_cancelado:
+            self.label_dup.setText(" | Análisis de duplicados cancelado")
+        else:
+            self.label_dup.setText(
+                f" | {resumen['grupos_dup']} grupos duplicados "
+                f"({resumen['total_copias']} copias)")
+
+    # ---- Selector de tipos de archivo ----
+
+    def _construir_menu_tipos(self):
+        """Rellena el menú 'Tipos' con las categorías y extensiones
+        presentes en la carpeta cargada."""
+        self.menu_tipos.clear()
+        self.action_ext = {}
+        self.action_cat = {}
+
+        for cat, exts in self.tipos_presentes.items():
+            act_cat = QAction(cat, self.menu_tipos)
+            act_cat.setCheckable(True)
+            fuente = act_cat.font()
+            fuente.setBold(True)
+            act_cat.setFont(fuente)
+            act_cat.triggered.connect(
+                lambda checked, c=cat: self._toggle_categoria(c, checked))
+            self.menu_tipos.addAction(act_cat)
+            self.action_cat[cat] = act_cat
+
+            for e in exts:
+                act = QAction(f"        {e}", self.menu_tipos)
+                act.setCheckable(True)
+                act.triggered.connect(
+                    lambda checked, ex=e: self._toggle_ext(ex, checked))
+                self.menu_tipos.addAction(act)
+                self.action_ext[e] = act
+
+            self.menu_tipos.addSeparator()
+
+        act_todo = QAction("Seleccionar todo", self.menu_tipos)
+        act_todo.triggered.connect(lambda: self._seleccionar_todos_tipos(True))
+        self.menu_tipos.addAction(act_todo)
+
+        act_nada = QAction("Quitar todo", self.menu_tipos)
+        act_nada.triggered.connect(lambda: self._seleccionar_todos_tipos(False))
+        self.menu_tipos.addAction(act_nada)
+
+        self._sincronizar_menu_tipos()
+
+    def _toggle_ext(self, ext, checked):
+        if checked:
+            self.extensiones_seleccionadas.add(ext)
+        else:
+            self.extensiones_seleccionadas.discard(ext)
+        self._sincronizar_categorias()
+        self._actualizar_boton_tipos()
+        self.pagina_actual = 0
+        self._refrescar_grilla()
+
+    def _toggle_categoria(self, cat, checked):
+        for e in self.tipos_presentes.get(cat, []):
+            if checked:
+                self.extensiones_seleccionadas.add(e)
+            else:
+                self.extensiones_seleccionadas.discard(e)
+            if e in self.action_ext:
+                self.action_ext[e].setChecked(checked)
+        self._actualizar_boton_tipos()
+        self.pagina_actual = 0
+        self._refrescar_grilla()
+
+    def _seleccionar_todos_tipos(self, marcar):
+        if marcar:
+            self.extensiones_seleccionadas = set(self.action_ext.keys())
+        else:
+            self.extensiones_seleccionadas = set()
+        self._sincronizar_menu_tipos()
+        self.pagina_actual = 0
+        self._refrescar_grilla()
+
+    def _sincronizar_categorias(self):
+        """Marca cada categoría solo si todas sus extensiones están activas."""
+        for cat, exts in self.tipos_presentes.items():
+            todas = bool(exts) and all(
+                e in self.extensiones_seleccionadas for e in exts)
+            if cat in self.action_cat:
+                self.action_cat[cat].setChecked(todas)
+
+    def _sincronizar_menu_tipos(self):
+        """Sincroniza el estado visual de las casillas con la selección."""
+        for e, act in self.action_ext.items():
+            act.setChecked(e in self.extensiones_seleccionadas)
+        self._sincronizar_categorias()
+        self._actualizar_boton_tipos()
+
+    def _actualizar_boton_tipos(self):
+        n = len(self.extensiones_seleccionadas)
+        total = len(self.action_ext)
+        self.btn_tipos.setText(f"🗂  Tipos ({n}/{total}) ▾")
+
     def deshacer_movimiento(self):
-        deshechos = self.organizador.deshacer()
+        deshechos = self.gestor.deshacer()
         if deshechos is None:
             return
 
@@ -550,10 +1109,10 @@ class VentanaPrincipal(QMainWindow):
 
         self.label_estado.setText(f"↩ Deshecho: {len(deshechos)} fotos devueltas")
 
-        n = len(self.organizador.log_movimientos)
+        n = len(self.gestor.log_movimientos)
         self.btn_deshacer.setEnabled(n > 0)
         self.label_deshacer.setText(
-            f"↩ Deshacer ({n}/{self.organizador.MAX_DESHACER})" if n > 0 else ""
+            f"↩ Deshacer ({n}/{self.gestor.MAX_DESHACER})" if n > 0 else ""
         )
 
         self._refrescar_grilla()
@@ -597,17 +1156,34 @@ class VentanaPrincipal(QMainWindow):
         self._refrescar_grilla()
 
     def _on_seleccion_cambiada(self):
-        pass
+        items = self.grilla_fotos.selectedItems()
+        if not items:
+            self.panel_preview.limpiar()
+            return
+        if len(items) == 1:
+            ruta = items[0].data(RUTA_ROLE)
+            if ruta:
+                # Mostrar la ruta de origen completa del archivo seleccionado.
+                self.label_estado.setText(f"📄 {ruta}")
+                self.label_estado.setToolTip(ruta)
+                foto = next(
+                    (f for f in self.gestor.todas_las_fotos
+                     if f['ruta'] == ruta), None)
+                if foto is not None:
+                    self.panel_preview.mostrar(foto)
+        else:
+            self.label_estado.setText(f"{len(items)} archivos seleccionados")
+            self.label_estado.setToolTip("")
 
     def _on_foto_doble_click(self, item):
         ruta = item.data(RUTA_ROLE)
-        if ruta:
-            try:
-                img = Image.open(ruta)
-                img.show()
-            except Exception:
-                QMessageBox.warning(self, "Error",
-                                    "No se pudo abrir la imagen.")
+        if not ruta:
+            return
+        try:
+            os.startfile(ruta)  # abre con la app predeterminada de Windows
+        except Exception:
+            QMessageBox.warning(self, "Error",
+                                "No se pudo abrir el archivo.")
 
     def _on_carpeta_clickeada(self, item):
         nombre_carpeta = item.data(Qt.UserRole)
@@ -616,7 +1192,7 @@ class VentanaPrincipal(QMainWindow):
         items_seleccionados = self.grilla_fotos.selectedItems()
         if not items_seleccionados:
             QMessageBox.information(self, "Info",
-                                    "Selecciona fotos primero en el panel izquierdo.")
+                                    "Selecciona archivos primero en el panel izquierdo.")
             return
         self._mover_seleccionadas_a_carpeta(nombre_carpeta, items_seleccionados)
 
@@ -649,13 +1225,13 @@ class VentanaPrincipal(QMainWindow):
         ]
         if not items:
             QMessageBox.information(self, "Info",
-                                    "Todas las fotos seleccionadas ya fueron asignadas.")
+                                    "Todos los archivos seleccionados ya fueron asignados.")
             return
 
         rutas = [it.data(RUTA_ROLE) for it in items]
 
         # Verificar duplicados entre seleccionados
-        rutas_copia = [r for r in rutas if self.organizador.es_copia_duplicado(r)]
+        rutas_copia = [r for r in rutas if self.gestor.es_copia_duplicado(r)]
 
         if rutas_copia:
             dialogo = DialogoDuplicados(len(rutas_copia), self)
@@ -669,7 +1245,7 @@ class VentanaPrincipal(QMainWindow):
                 rutas_final = []
                 for r in rutas:
                     if r in rutas_copia:
-                        grupo = self.organizador.obtener_grupo_duplicado(r)
+                        grupo = self.gestor.obtener_grupo_duplicado(r)
                         if grupo and grupo['original']['ruta'] in self.rutas_asignadas:
                             carpeta_orig = self.rutas_asignadas[
                                 grupo['original']['ruta']]
@@ -688,7 +1264,7 @@ class VentanaPrincipal(QMainWindow):
         if not rutas:
             return
 
-        movidos = self.organizador.mover_fotos_a_carpeta(rutas, nombre_carpeta)
+        movidos = self.gestor.mover_fotos_a_carpeta(rutas, nombre_carpeta)
         if not movidos:
             return
 
@@ -696,12 +1272,12 @@ class VentanaPrincipal(QMainWindow):
             self.rutas_asignadas[src] = nombre_carpeta
 
         self.label_estado.setText(
-            f"✅ Movidas {len(movidos)} fotos a \"{nombre_carpeta}\"")
+            f"✅ Movidos {len(movidos)} archivos a \"{nombre_carpeta}\"")
 
-        n = len(self.organizador.log_movimientos)
+        n = len(self.gestor.log_movimientos)
         self.btn_deshacer.setEnabled(n > 0)
         self.label_deshacer.setText(
-            f"↩ Deshacer ({n}/{self.organizador.MAX_DESHACER})")
+            f"↩ Deshacer ({n}/{self.gestor.MAX_DESHACER})")
 
         self._refrescar_grilla()
         self._refrescar_carpetas()
@@ -712,7 +1288,7 @@ class VentanaPrincipal(QMainWindow):
         if not nombre:
             return
         try:
-            self.organizador.crear_carpeta(nombre)
+            self.gestor.crear_carpeta(nombre)
             self.input_carpeta.clear()
             self._refrescar_carpetas()
             self.label_estado.setText(f"📁 Carpeta \"{nombre}\" creada")
@@ -725,12 +1301,13 @@ class VentanaPrincipal(QMainWindow):
     def _refrescar_grilla(self):
         self.grilla_fotos.clear()
 
-        fotos, total_pag, total_filt = self.organizador.obtener_pagina_fotos(
+        fotos, total_pag, total_filt = self.gestor.obtener_pagina_fotos(
             pagina=self.pagina_actual,
             tam_pagina=self.tam_pagina_actual,
             busqueda=self.busqueda_actual,
             orden=self.orden_actual,
             filtro=self.filtro_actual,
+            extensiones=self.extensiones_seleccionadas,
         )
 
         self.total_paginas = total_pag
@@ -738,7 +1315,7 @@ class VentanaPrincipal(QMainWindow):
 
         # Mapa rápido: ruta -> cantidad de copias en grupo
         dup_lookup = {}
-        for g in self.organizador.grupos_duplicados:
+        for g in self.gestor.grupos_duplicados:
             for p in g['copias']:
                 dup_lookup[p['ruta']] = len(g['fotos'])
 
@@ -752,7 +1329,7 @@ class VentanaPrincipal(QMainWindow):
             item.setData(DUP_ROLE, ruta in dup_lookup)
             item.setData(DUP_CANT_ROLE, dup_lookup.get(ruta, 0))
 
-            pixmap = self._obtener_thumbnail(ruta)
+            pixmap = self._obtener_thumbnail(foto)
 
             if ruta in self.rutas_asignadas:
                 carpeta = self.rutas_asignadas[ruta]
@@ -765,7 +1342,7 @@ class VentanaPrincipal(QMainWindow):
         if self.total_filtradas > 0:
             self.label_pagina.setText(
                 f"Página {self.pagina_actual + 1} de {self.total_paginas}  "
-                f"({self.total_filtradas} fotos)")
+                f"({self.total_filtradas} archivos)")
         else:
             self.label_pagina.setText("Sin resultados")
 
@@ -773,23 +1350,54 @@ class VentanaPrincipal(QMainWindow):
         self.btn_siguiente.setEnabled(
             self.pagina_actual < self.total_paginas - 1)
 
-    def _obtener_thumbnail(self, ruta):
+    def _obtener_thumbnail(self, foto):
+        ruta = foto['ruta']
         if ruta in self.cache_thumbnails:
             return self.cache_thumbnails[ruta]
 
-        try:
-            pil_img = generar_thumbnail(ruta)
-            if pil_img:
-                qt_img = ImageQt(pil_img)
-                pixmap = QPixmap.fromImage(qt_img)
-            else:
-                pixmap = QPixmap(150, 150)
-                pixmap.fill(QColor(50, 50, 50))
-        except Exception:
-            pixmap = QPixmap(150, 150)
-            pixmap.fill(QColor(50, 50, 50))
+        if foto['categoria'] == 'Imágenes':
+            try:
+                pil_img = generar_thumbnail(ruta)
+                if pil_img:
+                    qt_img = ImageQt(pil_img)
+                    pixmap = QPixmap.fromImage(qt_img)
+                else:
+                    pixmap = self._thumbnail_generico(foto)
+            except Exception:
+                pixmap = self._thumbnail_generico(foto)
+        else:
+            pixmap = self._thumbnail_generico(foto)
 
         self.cache_thumbnails[ruta] = pixmap
+        return pixmap
+
+    def _thumbnail_generico(self, foto):
+        """Dibuja un ícono de archivo con la extensión, coloreado por categoría."""
+        ext = foto['ext'].lstrip('.').upper()
+        r, g, b = COLORES_CATEGORIA.get(foto['categoria'], (120, 120, 120))
+
+        pixmap = QPixmap(150, 150)
+        pixmap.fill(QColor(36, 36, 36))
+
+        p = QPainter(pixmap)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        # Hoja de documento con esquina doblada
+        cuerpo = QRect(38, 26, 74, 98)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(r, g, b))
+        p.drawRoundedRect(cuerpo, 8, 8)
+
+        p.setBrush(QColor(255, 255, 255, 60))
+        p.drawRect(QRect(cuerpo.right() - 22, cuerpo.top(), 22, 22))
+
+        # Etiqueta con la extensión
+        p.setPen(QColor(255, 255, 255))
+        fuente = QFont("Segoe UI", 13, QFont.Bold)
+        p.setFont(fuente)
+        p.drawText(cuerpo, Qt.AlignCenter, ext[:5])
+
+        p.end()
         return pixmap
 
     def _hacer_thumbnail_asignado(self, pixmap, nombre_carpeta):
@@ -822,7 +1430,7 @@ class VentanaPrincipal(QMainWindow):
 
     def _refrescar_carpetas(self):
         self.lista_carpetas.clear()
-        carpetas = self.organizador.obtener_carpetas_destino()
+        carpetas = self.gestor.obtener_carpetas_destino()
         for c in carpetas:
             texto = f"📁  {c['nombre']}  ({c['conteo']})"
             item = QListWidgetItem(texto)
@@ -831,13 +1439,13 @@ class VentanaPrincipal(QMainWindow):
 
     def _refrescar_duplicados(self):
         self.arbol_dup.clear()
-        if not self.organizador.grupos_duplicados:
+        if not self.gestor.grupos_duplicados:
             item = QTreeWidgetItem(["No hay duplicados"])
             item.setForeground(0, QColor(100, 100, 100))
             self.arbol_dup.addTopLevelItem(item)
             return
 
-        for i, grupo in enumerate(self.organizador.grupos_duplicados):
+        for i, grupo in enumerate(self.gestor.grupos_duplicados):
             nombre_original = grupo['original']['nombre']
             cantidad = len(grupo['fotos'])
             padre = QTreeWidgetItem([
@@ -867,10 +1475,21 @@ class VentanaPrincipal(QMainWindow):
             self.arbol_dup.addTopLevelItem(padre)
             padre.setExpanded(False)
 
+    def closeEvent(self, event):
+        # Detener el análisis en segundo plano antes de cerrar, para no
+        # destruir un QThread en ejecución.
+        self._detener_trabajador_dup()
+        super().closeEvent(event)
+
 
 def main():
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
+
+    # Ícono de la aplicación (ventana y barra de tareas).
+    icono = ruta_recurso('icono.ico')
+    if os.path.exists(icono):
+        app.setWindowIcon(QIcon(icono))
 
     paleta = app.palette()
     paleta.setColor(QPalette.Window, QColor(30, 30, 30))
